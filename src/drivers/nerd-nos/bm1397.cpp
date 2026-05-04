@@ -312,6 +312,11 @@ static uint8_t _send_init(uint64_t frequency, uint16_t asic_count)
     }
     Serial.printf("%i chip(s) detected on the chain, expected %i\n", chip_counter, asic_count);
 
+    if (chip_counter == 0) {
+        Serial.println("ERROR: No ASIC chips detected, aborting init");
+        return 0;
+    }
+
     // send serial data
     vTaskDelay(SLEEP_TIME / portTICK_PERIOD_MS);
     _send_chain_inactive();
@@ -527,4 +532,3 @@ bool BM1397_proccess_work(uint32_t version, uint16_t timeout, task_result *resul
 
     return true;
 }
-

@@ -163,6 +163,10 @@ void nerdnos_init() {
   SERIAL_init();
   int chips = BM1397_init(300, 1);
   Serial.printf("found bm1397: %d\n", chips);
+  if (chips == 0) {
+    Serial.println("ERROR: BM1397 not found, skipping baud configuration");
+    return;
+  }
   int baud = BM1397_set_max_baud();
   vTaskDelay(100 / portTICK_PERIOD_MS);
   SERIAL_set_baud(baud);
