@@ -33,7 +33,7 @@ extern TSettings Settings;
 bool invertColors = false;
 
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "europe.pool.ntp.org", 0, 60000); // Initialize with 0 offset, we'll set it correctly in setup_monitor
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 0, 60000); // Will be set to local timezone automatically
 unsigned int bitcoin_price=0;
 String current_block = "793261";
 global_data gData;
@@ -45,48 +45,112 @@ unsigned long initialMillis = millis();
 unsigned long initialTime = 0;
 unsigned long mPoolUpdate = 0;
 
-// Helper function to check if we're in DST (Daylight Saving Time) for Europe
-bool checkDST() {
-    time_t now = time(nullptr);
-    struct tm *timeinfo = localtime(&now);
-    
-    // Simple DST check for European time zones
-    if (timeinfo->tm_mon > 2 && timeinfo->tm_mon < 10) {
-        // April to September is definitely DST
-        return true;
-    } else if (timeinfo->tm_mon == 2) {
-        // March - DST starts on the last Sunday
-        int lastSunday = 31 - (timeinfo->tm_wday + 31 - 7) % 7;
-        if (timeinfo->tm_mday >= lastSunday && timeinfo->tm_wday == 0 && timeinfo->tm_hour >= 2) {
-            return true;
-        } else if (timeinfo->tm_mday > lastSunday) {
-            return true;
-        }
-    } else if (timeinfo->tm_mon == 10) {
-        // October - DST ends on the last Sunday
-        int lastSunday = 31 - (timeinfo->tm_wday + 31 - 7) % 7;
-        if (timeinfo->tm_mday < lastSunday || (timeinfo->tm_mday == lastSunday && timeinfo->tm_hour < 3)) {
-            return true;
+// Auto-detected timezone offset in seconds
+int autoTimezoneOffset = 0;
+bool timezoneDetected = false;
+
+// Function to automatically detect timezone based on IP location
+bool detectTimezone() {
+    if(WiFi.status() != WL_CONNECTED) {
+        Serial.println("Cannot detect timezone - WiFi not connected");
+        return false;
+    }
+
+    const char* timezoneApis[] = {
+        "http://ip-api.com/json/?fields=status,message,timezone,offset",
+        "http://worldtimeapi.org/api/ip"
+    };
+
+    HTTPClient http;
+    for (size_t apiIndex = 0; apiIndex < (sizeof(timezoneApis) / sizeof(timezoneApis[0])); apiIndex++) {
+        for (uint8_t attempt = 0; attempt < 2; attempt++) {
+            Serial.println("Detecting timezone from IP location...");
+            Serial.println("Timezone API: " + String(timezoneApis[apiIndex]) + " (try " + String(attempt + 1) + ")");
+
+            http.begin(timezoneApis[apiIndex]);
+            http.setTimeout(5000);
+            int httpCode = http.GET();
+
+            if (httpCode == HTTP_CODE_OK) {
+                String payload = http.getString();
+                DynamicJsonDocument doc(1024);
+                DeserializationError err = deserializeJson(doc, payload);
+
+                if (!err) {
+                    int detectedOffset = 0;
+                    bool hasOffset = false;
+                    String timezone = "Unknown";
+                    bool dstKnown = false;
+                    bool isDst = false;
+
+                    if (doc.containsKey("raw_offset")) {
+                        int rawOffset = doc["raw_offset"].as<int>();
+                        int dstOffset = doc["dst_offset"] | 0;
+                        detectedOffset = rawOffset + dstOffset;
+                        hasOffset = true;
+                        timezone = doc["timezone"] | "Unknown";
+                        dstKnown = doc.containsKey("dst");
+                        if (dstKnown) {
+                            isDst = doc["dst"].as<bool>();
+                        }
+                    } else if (String(doc["status"] | "") == "success" && doc.containsKey("offset")) {
+                        detectedOffset = doc["offset"].as<int>();
+                        hasOffset = true;
+                        timezone = doc["timezone"] | "Unknown";
+                    }
+
+                    if (hasOffset) {
+                        autoTimezoneOffset = detectedOffset;
+                        timezoneDetected = true;
+
+                        Serial.println("Timezone detected: " + timezone);
+                        Serial.println("Offset: " + String(autoTimezoneOffset) + " seconds");
+                        if (dstKnown) {
+                            Serial.println("DST active: " + String(isDst ? "Yes" : "No"));
+                        }
+
+                        http.end();
+                        return true;
+                    }
+
+                    Serial.println("Timezone payload missing required fields");
+                } else {
+                    Serial.println("Failed to parse timezone payload: " + String(err.c_str()));
+                }
+            } else {
+                Serial.println("Failed to detect timezone, HTTP code: " + String(httpCode));
+                if (httpCode < 0) {
+                    Serial.println("HTTP error: " + HTTPClient::errorToString(httpCode));
+                }
+            }
+
+            http.end();
+            delay(250);
         }
     }
+
+    // Fallback to UTC if detection fails
+    Serial.println("Using UTC as fallback");
+    autoTimezoneOffset = 0;
+    timezoneDetected = false;
     return false;
 }
 
 
-// Function to force an immediate NTP update with the current timezone settings
+// Function to force an immediate NTP update
 void forceNTPUpdate() {
     if(WiFi.status() == WL_CONNECTED) {
-        // Force update the time with current timezone settings
-        bool dstActive = checkDST();
-        int offset = 3600 * Settings.Timezone + (dstActive ? 3600 : 0);
-        timeClient.setTimeOffset(offset);
-        
+        // Detect timezone if not already done
+        if (!timezoneDetected) {
+            detectTimezone();
+        }
+
+        // Force update the time with detected timezone
+        timeClient.setTimeOffset(autoTimezoneOffset);
         if(timeClient.update()) {
             initialTime = timeClient.getEpochTime();
             mTriggerUpdate = millis();
-            Serial.println("Forced NTP update with timezone: " + String(Settings.Timezone) + 
-                          ", DST: " + String(dstActive ? "Yes" : "No") + 
-                          ", Offset: " + String(offset) + " seconds");
+            Serial.println("Forced NTP update with auto-detected timezone");
         } else {
             Serial.println("Failed to force NTP update");
         }
@@ -96,20 +160,18 @@ void forceNTPUpdate() {
 }
 
 void setup_monitor(void){
-    /******** TIME ZONE SETTING *****/
+    /******** TIME SETUP (AUTO-DETECT) *****/
 
     timeClient.begin();
-    
-    // Apply timezone offset plus 1 hour if in DST
-    bool dstActive = checkDST();
-    timeClient.setTimeOffset(3600 * Settings.Timezone + (dstActive ? 3600 : 0));
 
-    Serial.println("TimeClient setup done");
-    Serial.print("DST active: ");
-    Serial.println(dstActive ? "Yes" : "No");
-    Serial.print("Timezone offset: ");
-    Serial.print(3600 * Settings.Timezone + (dstActive ? 3600 : 0));
-    Serial.println(" seconds");
+    // Automatically detect timezone based on IP location
+    if (detectTimezone()) {
+        timeClient.setTimeOffset(autoTimezoneOffset);
+        Serial.println("TimeClient setup done with auto-detected timezone");
+    } else {
+        timeClient.setTimeOffset(0);
+        Serial.println("TimeClient setup done (UTC fallback)");
+    }
 #ifdef NERDMINER_T_HMI
     poolAPIUrl = getPoolAPIUrl();
     Serial.println("poolAPIUrl: " + poolAPIUrl);
@@ -259,15 +321,17 @@ void getTime(unsigned long* currentHours, unsigned long* currentMinutes, unsigne
   //Check if need an NTP call to check current time
   if((mTriggerUpdate == 0) || (millis() - mTriggerUpdate > UPDATE_PERIOD_h * 60 * 60 * 1000)){ //60 sec. * 60 min * 1000ms
     if(WiFi.status() == WL_CONNECTED) {
-        // Force update the time with current timezone settings
-        timeClient.setTimeOffset(3600 * Settings.Timezone + (checkDST() ? 3600 : 0));
+        // Re-detect timezone periodically (in case DST changed)
+        if (!timezoneDetected || (millis() - mTriggerUpdate > 24 * 60 * 60 * 1000)) { // Re-check every 24 hours
+            detectTimezone();
+        }
+
+        // Update time with auto-detected timezone
+        timeClient.setTimeOffset(autoTimezoneOffset);
         if(timeClient.update()) {
             mTriggerUpdate = millis(); //NTP call to get current time
             initialTime = timeClient.getEpochTime(); // Guarda la hora inicial (en segundos desde 1970)
-            Serial.print("TimeClient NTPupdateTime ");
-            Serial.print(" with timezone offset: ");
-            Serial.print(3600 * Settings.Timezone + (checkDST() ? 3600 : 0));
-            Serial.println(" seconds");
+            Serial.println("TimeClient NTP update with local time");
         }
     }
   }
